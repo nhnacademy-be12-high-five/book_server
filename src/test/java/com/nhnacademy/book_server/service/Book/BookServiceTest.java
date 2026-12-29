@@ -10,6 +10,9 @@ import com.nhnacademy.book_server.feign.OrderFeignClient;
 import com.nhnacademy.book_server.mapper.CategoryMapper;
 import com.nhnacademy.book_server.repository.*;
 import com.nhnacademy.book_server.repository.review.ReviewRepository;
+import com.nhnacademy.book_server.exception.BusinessException;
+import com.nhnacademy.book_server.exception.ErrorCode;
+import com.nhnacademy.book_server.service.BookRankingService;
 import com.nhnacademy.book_server.service.BookService;
 import com.nhnacademy.book_server.service.search.ElasticService;
 import jakarta.persistence.EntityManager;
@@ -26,13 +29,12 @@ import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
 
-import java.time.Duration;
 import java.time.LocalDate;
 import java.util.*;
 
@@ -54,6 +56,7 @@ class BookServiceTest {
     @Mock private AuthorRepository authorRepository;
     @Mock private BookAuthorRepository bookAuthorRepository;
     @Mock private StringRedisTemplate redisTemplate;
+    @Mock private BookRankingService bookRankingService;
     @Mock private ObjectMapper objectMapper;
     @Mock private ReviewRepository reviewRepository;
     @Mock private BookReviewAiRepository bookReviewAiRepository;
@@ -66,7 +69,6 @@ class BookServiceTest {
     @Mock private JdbcTemplate jdbcTemplate;
 
     // Redis Operations Mocking
-    @Mock private ValueOperations<String, String> valueOperations;
     @Mock private ZSetOperations<String, String> zSetOperations;
 
     @BeforeEach
@@ -162,16 +164,11 @@ class BookServiceTest {
     // ============================================================
 
     @Test
-    @DisplayName("도서 상세 조회 - Redis 조회수 증가 및 상세 정보 반환")
+    @DisplayName("도서 상세 조회 - 회원 조회수 집계 및 상세 정보 반환")
     void findBookById_Success() {
         // given
         Long bookId = 1L;
         Book book = Book.builder().id(bookId).title("상세 도서").build();
-
-        // Redis Mock
-        given(redisTemplate.opsForValue()).willReturn(valueOperations);
-        given(valueOperations.setIfAbsent(anyString(), anyString(), any(Duration.class))).willReturn(true);
-        given(redisTemplate.opsForZSet()).willReturn(zSetOperations);
 
         // DB Mock
         given(bookRepository.findById(bookId)).willReturn(Optional.of(book));
@@ -179,11 +176,49 @@ class BookServiceTest {
         given(reviewRepository.findByBookId(eq(bookId), any())).willReturn(Page.empty());
 
         // when
-        BookResponse response = bookService.findBookById(bookId);
+        BookResponse response = bookService.findBookById(bookId, 7L);
 
         // then
         assertThat(response.bookId()).isEqualTo(bookId);
-        verify(zSetOperations).incrementScore(anyString(), eq(String.valueOf(bookId)), eq(1.0));
+        verify(bookRankingService).recordView(bookId, 7L);
+    }
+
+    @Test
+    @DisplayName("도서 상세 조회 - 비회원과 관리자 조회는 정상 응답하되 집계하지 않음")
+    void findBookById_GuestAndAdmin_NotCounted() {
+        givenBookDetail(1L);
+
+        assertThat(bookService.findBookById(1L, null).bookId()).isEqualTo(1L);
+        assertThat(bookService.findBookById(1L).bookId()).isEqualTo(1L);
+
+        verifyNoInteractions(bookRankingService);
+    }
+
+    @Test
+    @DisplayName("도서 상세 조회 - 존재하지 않는 도서는 집계하지 않음")
+    void findBookById_NotFound_NotCounted() {
+        given(bookRepository.findById(999L)).willReturn(Optional.empty());
+
+        assertThrows(RuntimeException.class, () -> bookService.findBookById(999L, 7L));
+
+        verifyNoInteractions(bookRankingService);
+    }
+
+    @Test
+    @DisplayName("도서 상세 조회 - Redis 집계 실패 시에도 상세 정보는 반환")
+    void findBookById_RankingFailure_StillReturnsBook() {
+        givenBookDetail(1L);
+        given(bookRankingService.recordView(1L, 7L))
+                .willThrow(new RedisConnectionFailureException("redis down"));
+
+        assertThat(bookService.findBookById(1L, 7L).bookId()).isEqualTo(1L);
+    }
+
+    private void givenBookDetail(Long bookId) {
+        given(bookRepository.findById(bookId))
+                .willReturn(Optional.of(Book.builder().id(bookId).title("상세 도서").build()));
+        given(bookReviewAiRepository.findByBook_Id(bookId)).willReturn(Optional.empty());
+        given(reviewRepository.findByBookId(eq(bookId), any())).willReturn(Page.empty());
     }
 
     @Test
@@ -199,23 +234,41 @@ class BookServiceTest {
     }
 
     @Test
-    @DisplayName("주간 인기 도서 조회 (getWeeklyPopularBooks) - Redis 연산 확인")
-    void getWeeklyPopularBooks_Success() {
-        int limit = 5;
-        Set<String> topIds = new LinkedHashSet<>(List.of("10", "20"));
+    @DisplayName("주간 인기 도서 조회 - DB 조회 순서가 달라도 Redis 순위 유지")
+    void getWeeklyPopularBooks_KeepsRankingOrder() {
+        given(bookRankingService.getWeeklyTopBookIds(3)).willReturn(List.of(20L, 30L, 10L));
+        given(bookRepository.findAllById(List.of(20L, 30L, 10L))).willReturn(List.of(
+                Book.builder().id(10L).title("3위").build(),
+                Book.builder().id(20L).title("1위").build(),
+                Book.builder().id(30L).title("2위").build()));
 
-        given(redisTemplate.opsForZSet()).willReturn(zSetOperations);
-        given(zSetOperations.unionAndStore(anyString(), any(List.class), anyString())).willReturn(2L);
-        given(zSetOperations.reverseRange("weekly_ranking", 0, limit - 1)).willReturn(topIds);
+        List<BookResponse> result = bookService.getWeeklyPopularBooks(3);
 
-        Book b1 = Book.builder().id(10L).title("인기1").build();
-        Book b2 = Book.builder().id(20L).title("인기2").build();
-        given(bookRepository.findAllById(anyList())).willReturn(List.of(b1, b2));
+        assertThat(result).extracting(BookResponse::bookId).containsExactly(20L, 30L, 10L);
+    }
 
-        List<BookResponse> result = bookService.getWeeklyPopularBooks(limit);
+    @Test
+    @DisplayName("주간 인기 도서 조회 - 데이터가 없으면 DB 조회 없이 빈 리스트 반환")
+    void getWeeklyPopularBooks_Empty() {
+        given(bookRankingService.getWeeklyTopBookIds(5)).willReturn(List.of());
 
-        assertThat(result).hasSize(2);
-        assertThat(result.getFirst().bookId()).isEqualTo(10L);
+        assertThat(bookService.getWeeklyPopularBooks(5)).isEmpty();
+
+        verifyNoInteractions(bookRepository);
+    }
+
+    @Test
+    @DisplayName("주간 인기 도서 조회 - 1 미만의 limit은 예외, 과도한 limit은 최대 100으로 제한")
+    void getWeeklyPopularBooks_LimitValidation() {
+        for (int invalid : new int[]{0, -1, Integer.MIN_VALUE}) {
+            BusinessException e = assertThrows(BusinessException.class,
+                    () -> bookService.getWeeklyPopularBooks(invalid));
+            assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_INPUT_VALUE);
+        }
+        verifyNoInteractions(bookRankingService);
+
+        bookService.getWeeklyPopularBooks(Integer.MAX_VALUE);
+        verify(bookRankingService).getWeeklyTopBookIds(100);
     }
 
     @Test

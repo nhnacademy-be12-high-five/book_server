@@ -20,6 +20,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.context.annotation.Lazy;
+import org.springframework.dao.DataAccessException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -33,11 +34,7 @@ import org.springframework.util.StringUtils;
 
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
-import java.time.Duration;
 import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
-import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -52,6 +49,7 @@ public class BookService {
     private final AuthorRepository authorRepository;
     private final BookAuthorRepository bookAuthorRepository;
     private final StringRedisTemplate redisTemplate;
+    private final BookRankingService bookRankingService;
     private final ObjectMapper objectMapper;
     private final ReviewRepository reviewRepository;
     private final BookReviewAiRepository bookReviewAiRepository;
@@ -61,6 +59,8 @@ public class BookService {
     private final OrderFeignClient orderFeignClient;
     private final CategoryRepository categoryRepository;
     private final BookCategoryRepository bookCategoryRepository;
+
+    private static final int MAX_RANKING_LIMIT = 100;
 
     @PersistenceContext
     private EntityManager em;
@@ -163,14 +163,23 @@ public class BookService {
     // 1. 책 상세 조회 (리팩토링)
     // --------------------------------------------------------------
 
+    // 조회수를 집계하지 않는 상세 조회 (관리자용)
     @Transactional(readOnly = true)
     public BookResponse findBookById(Long id) {
-        // [1] 조회수 증가는 캐싱과 상관없이 무조건 실행 (기존 RedisTemplate 사용)
-        incrementViewCount(id);
-
-        // [2] 데이터 조회는 캐시 적용된 메서드 호출
         // 'this.getCache...'가 아니라 'self.getCache...'로 호출해야 프록시(캐시)가 작동함!
         return self.getCachedBookDetail(id);
+    }
+
+    // 조회수를 집계하는 상세 조회 (사용자용), 비회원이면 memberId는 null
+    @Transactional(readOnly = true)
+    public BookResponse findBookById(Long id, Long memberId) {
+        // [1] 존재하지 않는 도서는 여기서 예외가 발생하므로 집계되지 않음
+        BookResponse response = self.getCachedBookDetail(id);
+
+        // [2] 조회수 증가는 상세 정보의 캐시 여부와 상관없이 실행
+        incrementViewCount(id, memberId);
+
+        return response;
     }
 
     // [★핵심] 실제 DB 조회 로직 + 캐싱 적용
@@ -260,7 +269,17 @@ public class BookService {
         }
 
         bookRepository.deleteById(id);
+        evictBookDetailCache(id);
         log.info("도서 삭제 완료 - ID: {}", id);
+    }
+
+    // 삭제된 도서가 상세 캐시에 남아 계속 조회(집계)되는 것을 방지
+    private void evictBookDetailCache(Long id) {
+        try {
+            redisTemplate.delete("bookDetail::" + id);
+        } catch (DataAccessException e) {
+            log.warn("도서 상세 캐시 삭제 실패: bookId={}, error={}", id, e.getMessage());
+        }
     }
 
     // bulk api 조회
@@ -280,78 +299,33 @@ public class BookService {
                 .collect(Collectors.toList());
     }
 
-    public void incrementViewCount(Long bookId) {
+    // 회원별로 도서당 하루 1회만 집계 (비회원은 구분할 식별자가 없어 집계하지 않음)
+    public void incrementViewCount(Long bookId, Long memberId) {
+        if (memberId == null) {
+            return;
+        }
 
-        String logKey = "view_log:" + bookId;
-
-        // B. 일간 랭킹 키: "daily_ranking:20241208" (날짜별로 점수 저장)
-        String todayDate = LocalDate.now().format(DateTimeFormatter.BASIC_ISO_DATE);
-        String dailyRankingKey = "daily_ranking:" + todayDate;
-
-        // 사용자가 현재 조회한 순간부터 00:00 까지
-        long secondsUntilMidnight = getSecondsDay();
-
-        Boolean isFirstView = redisTemplate.opsForValue()
-                .setIfAbsent(logKey, "1", Duration.ofSeconds(secondsUntilMidnight));
-
-        // E. 오늘 처음 조회한 경우에만 점수 증가
-        if (Boolean.TRUE.equals(isFirstView)) {
-            redisTemplate.opsForZSet().incrementScore(dailyRankingKey, String.valueOf(bookId), 1.0);
-
-            // 8일뒤 랭킹 키 자동 삭제
-            redisTemplate.expire(dailyRankingKey, Duration.ofDays(8));
+        try {
+            bookRankingService.recordView(bookId, memberId);
+        } catch (DataAccessException e) {
+            // 집계 실패가 도서 상세 조회 실패로 이어지지 않도록 로그만 남김
+            log.warn("조회수 집계 실패: bookId={}, error={}", bookId, e.getMessage());
         }
     }
 
-    private long getSecondsDay() {
-        LocalDateTime now = LocalDateTime.now();
-        LocalDateTime midnight = now.toLocalDate().plusDays(1).atStartOfDay();
-        return ChronoUnit.SECONDS.between(now, midnight);
-    }
-
-    // 주간 인기 급상승 로직
-//    // @Scheduled(cron = "0 0 0 * * *")    // 조회수를 카운트 하는 로직이 매시간 반영
+    // 주간 인기 도서 (최근 7일 조회수 합산, 최대 10분 전 집계 결과)
     @Transactional(readOnly = true)
     public List<BookResponse> getWeeklyPopularBooks(int limit) {
-        String weeklyKey = "weekly_ranking";
-
-        List<String> recentKeys = new ArrayList<>();
-        for (int i = 0; i < 7; i++) {
-            String date = LocalDate.now().minusDays(i).format(DateTimeFormatter.BASIC_ISO_DATE);
-            recentKeys.add("daily_ranking:" + date);
-            log.info("추가됨 : {}",date);
+        if (limit < 1) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT_VALUE);
         }
 
-        if (!recentKeys.isEmpty()) {
+        // 점수가 높은 순으로 limit개 가져옴
+        List<Long> bookIds = bookRankingService.getWeeklyTopBookIds(Math.min(limit, MAX_RANKING_LIMIT));
 
-            // 1. 레디스 키 생성 -> 과거 7일치의 '일간 랭킹' 키를 생성하기 위해
-            // 첫 번째 키를 기준으로 나머지 키들과 합산
-            String firstKey = recentKeys.get(0);
-            List<String> otherKeys = recentKeys.subList(1, recentKeys.size());
-
-            // 2. 일간 랭킹 ZSet을 연산하여 새로운 키에 점수를 합산
-            if (otherKeys.isEmpty()) {
-                // 키가 하나뿐이면 그냥 복사하거나 그대로 사용 (여기선 생략 가능하지만 안전하게 복사)
-                redisTemplate.opsForZSet().unionAndStore(firstKey, Collections.emptyList(), weeklyKey);
-            }
-
-            else {
-                redisTemplate.opsForZSet().unionAndStore(firstKey, otherKeys, weeklyKey);
-            }
-            // 계산된 키는 10분 정도만 유지 (잦은 연산 방지)
-            redisTemplate.expire(weeklyKey, Duration.ofMinutes(10));
-        }
-
-        // 점수가 높은순으로 10개 가져옴
-        Set<String> topBookIds = redisTemplate.opsForZSet().reverseRange(weeklyKey, 0, limit - 1);
-
-        if (topBookIds == null || topBookIds.isEmpty()) {
+        if (bookIds.isEmpty()) {
             return List.of();
         }
-
-        List<Long> bookIds = topBookIds.stream()
-                .map(Long::valueOf)
-                .collect(Collectors.toList());
 
         // DB 조회 -> 가져온 아이디들을 이용해 데이터베이스에서 도서 정보 조회함
 

@@ -37,8 +37,9 @@ public class UserBookController implements UserBookSwagger {
     // 도서 한 권 상세 조회 (GET /api/books/{bookId})
     @Override
     @GetMapping("/books/{id}")
-    public ResponseEntity<BookResponse> getBookById(@PathVariable("id") Long bookId) {
-        BookResponse response = bookService.findBookById(bookId);
+    public ResponseEntity<BookResponse> getBookById(@PathVariable("id") Long bookId,
+                                                    @RequestHeader(value = "X-USER-ID", required = false) Long memberId) {
+        BookResponse response = bookService.findBookById(bookId, memberId);
         return ResponseEntity.ok(response);
     }
 

@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nhnacademy.book_server.controller.UserBookController;
 import com.nhnacademy.book_server.dto.BookResponse;
 import com.nhnacademy.book_server.dto.response.GetBookResponse;
+import com.nhnacademy.book_server.exception.BusinessException;
+import com.nhnacademy.book_server.exception.ErrorCode;
 import com.nhnacademy.book_server.service.BookService;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -101,13 +103,27 @@ class UserBookControllerTest {
         Long bookId = 1L;
         BookResponse book = createTestBookResponse(bookId);
 
-        given(bookService.findBookById(bookId)).willReturn(book);
+        given(bookService.findBookById(bookId, 7L)).willReturn(book);
 
         // when & then
         mockMvc.perform(get("/api/books/{id}", bookId)
+                        .header("X-USER-ID", 7L)
                         .contentType(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.title").value("테스트 도서 1"));
+    }
+
+    @Test
+    @DisplayName("도서 상세 조회 - X-USER-ID 헤더가 없는 비회원도 정상 조회")
+    void getBookById_Guest() throws Exception {
+        Long bookId = 1L;
+        given(bookService.findBookById(bookId, null)).willReturn(createTestBookResponse(bookId));
+
+        mockMvc.perform(get("/api/books/{id}", bookId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(1));
+
+        verify(bookService).findBookById(bookId, null);
     }
 
     @Test
@@ -138,6 +154,17 @@ class UserBookControllerTest {
                         .contentType(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.size()").value(1));
+    }
+
+    @Test
+    @DisplayName("주간 인기 도서 조회 - 유효하지 않은 size는 400 응답")
+    void getWeeklyPopular_InvalidSize() throws Exception {
+        given(bookService.getWeeklyPopularBooks(0))
+                .willThrow(new BusinessException(ErrorCode.INVALID_INPUT_VALUE));
+
+        mockMvc.perform(get("/api/books/popular").param("size", "0"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("C001"));
     }
 
     @Test

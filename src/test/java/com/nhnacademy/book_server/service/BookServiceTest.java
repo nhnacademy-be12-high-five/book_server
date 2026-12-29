@@ -6,6 +6,7 @@ import com.nhnacademy.book_server.entity.Category;
 import com.nhnacademy.book_server.feign.OrderFeignClient;
 import com.nhnacademy.book_server.repository.*;
 import com.nhnacademy.book_server.repository.review.ReviewRepository;
+import com.nhnacademy.book_server.service.BookRankingService;
 import com.nhnacademy.book_server.service.BookService;
 import com.nhnacademy.book_server.service.search.ElasticService;
 import org.junit.jupiter.api.DisplayName;
@@ -37,6 +38,7 @@ class BookServiceTest {
     @Mock private AuthorRepository authorRepository;
     @Mock private BookAuthorRepository bookAuthorRepository;
     @Mock private StringRedisTemplate redisTemplate;
+    @Mock private BookRankingService bookRankingService;
     @Mock private ObjectMapper objectMapper;
     @Mock private ReviewRepository reviewRepository;
     @Mock private BookReviewAiRepository bookReviewAiRepository;
@@ -66,6 +68,7 @@ class BookServiceTest {
         verify(bookReviewAiRepository).findByBook_Id(bookId);
         verify(reviewRepository).findByBookId(eq(bookId), any());
         verify(bookRepository, times(1)).deleteById(bookId);
+        verify(redisTemplate).delete("bookDetail::" + bookId); // 삭제된 도서가 캐시로 조회되지 않도록 제거
     }
 
     @Test
